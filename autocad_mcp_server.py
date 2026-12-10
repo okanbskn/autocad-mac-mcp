@@ -25,8 +25,10 @@ import sys
 import time
 from pathlib import Path
 
+import drawing_model
+
 SERVER_NAME = "autocad-mac"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 
 BRIDGE_DIR = Path(os.environ.get("ACAD_MCP_DIR") or (Path.home() / "acad-mcp"))
@@ -542,6 +544,50 @@ TOOLS += [
                      "description": "Istege bagli [[x1,y1],[x2,y2]]: once bu alana zoom"},
           "max_size": {"type": "integer", "default": 1600, "minimum": 400, "maximum": 3000}},
          [], None),
+    # ---- Cevrimdisi model (anlik kopya / DXF) ----
+    tool("snapshot_drawing",
+         "Acik cizimin tum nesnelerini (ve blok tanimlarini) TEK seferde AutoCAD'den alip bellege "
+         "yukler; cizim kaydedilmez. Sonra snapshot_query / snapshot_summary AutoCAD'e dokunmadan, "
+         "cok hizli calisir. Cizim degistikce yeniden alin.",
+         {"include_blocks": {"type": "boolean", "default": True}}, [], None, timeout=600),
+    tool("load_dxf",
+         "Diskteki bir ASCII DXF dosyasini AutoCAD'e gerek olmadan okuyup bellege yukler; sonra "
+         "snapshot_query / snapshot_summary ile sorgulanir. DWG desteklenmez (AutoCAD'de SAVEAS > DXF).",
+         {"path": {"type": "string", "description": "DXF dosyasinin tam yolu"}}, ["path"], None),
+    tool("snapshot_query",
+         "Bellekteki cizim modelinde (snapshot_drawing veya load_dxf) nesne arar. Her nesne icin "
+         "handle, tip, katman, sinir kutusu, yazi, blok adi/oznitelikleri, uzunluk ve kapaliysa alan "
+         "(cizim biriminde ve m/m2) doner. Filtreler birlestirilebilir; tip/katman/blokta joker (*) "
+         "ve virgulle birden cok desen kullanilabilir.",
+         {"type": {"type": "string", "description": "or. LWPOLYLINE,LINE veya *TEXT"},
+          "layer": {"type": "string", "description": "or. DUVAR* veya A-*,KOLON"},
+          "block": {"type": "string", "description": "INSERT'lerde blok adi deseni"},
+          "text": {"type": "string", "description": "Yazi/oznitelik icinde gecen metin (buyuk/kucuk harf duyarsiz)"},
+          "window": {"type": "array", "items": PT, "minItems": 2, "maxItems": 2,
+                     "description": "[[x1,y1],[x2,y2]]"},
+          "window_mode": {"type": "string", "enum": ["intersects", "inside"], "default": "intersects"},
+          "space": {"type": "string", "enum": ["model", "paper"], "description": "Bos: hepsi"},
+          "definition": {"type": "string", "description": "Bu blok TANIMININ icindeki nesneleri ara"},
+          "closed": {"type": "boolean", "description": "Yalniz kapali (true) veya acik (false) nesneler"},
+          "limit": {"type": "integer", "default": 200, "minimum": 1, "maximum": 5000},
+          "offset": {"type": "integer", "default": 0, "minimum": 0},
+          "raw": {"type": "boolean", "default": False, "description": "Ham DXF grup kodlarini da ekle"}},
+         [], None),
+    tool("snapshot_summary",
+         "Bellekteki cizim modelini gruplayarak ozetler: grup basina adet, toplam uzunluk ve kapali "
+         "nesnelerin toplam alani (m/m2 karsiligiyla). Metraj ve cizim kontrolu icin. snapshot_query "
+         "ile ayni filtreleri alir.",
+         {"group_by": {"type": "string", "default": "layer",
+                       "description": "layer, type, block, space veya birlesimi (or. layer+type)"},
+          "type": {"type": "string"}, "layer": {"type": "string"}, "block": {"type": "string"},
+          "text": {"type": "string"},
+          "window": {"type": "array", "items": PT, "minItems": 2, "maxItems": 2},
+          "window_mode": {"type": "string", "enum": ["intersects", "inside"], "default": "intersects"},
+          "space": {"type": "string", "enum": ["model", "paper"]},
+          "definition": {"type": "string"}, "closed": {"type": "boolean"},
+          "include_layers": {"type": "boolean", "default": False,
+                             "description": "Katman tablosunu (renk, acik/donuk/kilitli) da ekle"}},
+         [], None),
     tool("undo",
          "Bu MCP sunucusunun yaptigi son degisiklik(ler)i geri alir (her arac cagrisi veya batch bir "
          "adimdir). AutoCAD'de UNDO Back ile o cagridan once konan isarete doner: o isaretten sonra "
@@ -553,14 +599,18 @@ TOOLS += [
 # Cizimi degistirmeyen araclar (gorunum degistirenler dahil)
 READ_ONLY_TOOLS = {"ping", "get_drawing_info", "list_layers", "list_entities", "get_entity",
                    "list_blocks", "get_block_attributes", "measure_area", "zoom_extents",
-                   "zoom_window", "capture_view"}
+                   "zoom_window", "capture_view", "snapshot_drawing", "load_dxf",
+                   "snapshot_query", "snapshot_summary"}
+# AutoCAD'e hic dokunmayan (yalniz bellekteki modelle calisan) araclar
+OFFLINE_TOOLS = {"load_dxf", "snapshot_query", "snapshot_summary"}
 # Var olan veriyi degistiren/silen araclar
 DESTRUCTIVE_TOOLS = {"delete_entities", "move_entities", "rotate_entities", "scale_entities",
                      "change_properties", "set_text", "set_block_attributes", "mirror_entities",
                      "save_drawing", "run_command", "execute_lisp", "undo", "batch"}
 IDEMPOTENT_TOOLS = READ_ONLY_TOOLS | {"create_layer", "set_current_layer", "change_properties",
                                       "set_text", "set_block_attributes", "save_drawing"}
-NO_BATCH = {"batch", "capture_view", "undo"}
+NO_BATCH = {"batch", "capture_view", "undo", "snapshot_drawing", "load_dxf",
+            "snapshot_query", "snapshot_summary"}
 
 for _t in TOOLS:
     _n = _t["name"]
@@ -661,6 +711,70 @@ def run_batch(args):
                                                 ensure_ascii=False, indent=2)}]
 
 
+MODEL = {"m": None}
+
+
+def _need_model():
+    m = MODEL["m"]
+    if m is None:
+        raise BridgeError("Bellekte cizim modeli yok. Once snapshot_drawing (acik cizim) veya "
+                          "load_dxf (DXF dosyasi) cagirin.")
+    return m
+
+
+def _text(obj):
+    return [{"type": "text", "text": json.dumps(obj, ensure_ascii=False, indent=2)}]
+
+
+def run_snapshot(args):
+    path = BRIDGE_DIR / "snapshot.ndjson"
+    res = send_to_acad(call("mcp:snapshot", lisp_str(str(path)),
+                            lisp(args.get("include_blocks", True))),
+                       TOOL_MAP["snapshot_drawing"]["_timeout"])
+    m = drawing_model.load_snapshot(str(path))
+    MODEL["m"] = m
+    return _text({"loaded": m.info(), "file": res.get("path") if isinstance(res, dict) else str(path)})
+
+
+def run_load_dxf(args):
+    path = os.path.expanduser(str(args["path"]))
+    if not os.path.isfile(path):
+        raise BridgeError("Dosya bulunamadi: %s" % path)
+    if path.lower().endswith(".dwg"):
+        raise BridgeError("DWG dogrudan okunamaz. AutoCAD'de SAVEAS ile DXF kaydedin ya da cizim "
+                          "aciksa snapshot_drawing kullanin.")
+    m = drawing_model.load_dxf(path)
+    MODEL["m"] = m
+    return _text({"loaded": m.info()})
+
+
+def _select(m, a):
+    return list(m.select(type=a.get("type"), layer=a.get("layer"), block=a.get("block"),
+                         text=a.get("text"), window=a.get("window"),
+                         window_mode=a.get("window_mode", "intersects"), space=a.get("space"),
+                         definition=a.get("definition"), closed=a.get("closed")))
+
+
+def run_snapshot_query(args):
+    m = _need_model()
+    ents = _select(m, args)
+    off, lim = int(args.get("offset", 0)), int(args.get("limit", 200))
+    um = m.unit_m
+    return _text({"model": m.info(), "total": len(ents), "offset": off,
+                  "returned": len(ents[off:off + lim]),
+                  "entities": [e.summary(um, raw=bool(args.get("raw"))) for e in ents[off:off + lim]]})
+
+
+def run_snapshot_summary(args):
+    m = _need_model()
+    ents = _select(m, args)
+    groups = m.summarize(ents, args.get("group_by") or "layer")
+    out = {"model": m.info(), "total": len(ents), "groups": groups}
+    if args.get("include_layers"):
+        out["layers"] = m.layers
+    return _text(out)
+
+
 def run_undo(args):
     steps = int(args.get("steps", 1))
     if steps < 1:
@@ -752,6 +866,14 @@ def run_tool(name, args):
         return capture_view(args)
     if name == "undo":
         return run_undo(args)
+    if name == "snapshot_drawing":
+        return run_snapshot(args)
+    if name == "load_dxf":
+        return run_load_dxf(args)
+    if name == "snapshot_query":
+        return run_snapshot_query(args)
+    if name == "snapshot_summary":
+        return run_snapshot_summary(args)
     t = TOOL_MAP[name]
     form = build_form(name, args)
     if is_mutating(name, args):

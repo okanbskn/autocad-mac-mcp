@@ -14,7 +14,7 @@
 ;;;  Klasor: ACAD_MCP_DIR ortam degiskeni, yoksa $HOME/acad-mcp
 ;;; ==========================================================================
 
-(setq mcp:*version* "1.1.0")
+(setq mcp:*version* "1.2.0")
 (setq mcp:*err* nil)
 (setq mcp:*marked* nil)
 ;; Bu yuklemeye ozgu kimlik: cizim kapatilip acilinca degisir, boylece sunucu
@@ -721,6 +721,55 @@
         (if (equal (cdr (assoc "ok" (cdr r))) 'mcp:false) (setq stop T))
         (setq out (cons r out)))))
   (mcp:arr (reverse out)))
+
+;;; ---- Anlik kopya (snapshot) ----
+;; Cizimdeki tum nesneleri (ve istenirse blok tanimlarini) satir basina bir
+;; JSON kaydi olarak dosyaya doker. Cizim kaydedilmez, adi degismez.
+;;   ["H", {ust bilgi}]   ["L", katman kaydi]   ["B", blok adi, blok kaydi]
+;;   ["E", blok adi veya null, entget listesi]
+(defun mcp:snap-write (f rec) (write-line (mcp:json rec) f))
+
+(defun mcp:snapshot (path blocks / f e n nb r name ok)
+  (if (not (and path (/= path ""))) (setq path (strcat (mcp:dir) "/snapshot.ndjson")))
+  (if (not (setq f (mcp:open path "w"))) (mcp:fail (strcat "Dosya yazilamadi: " path)))
+  (setq n 0 nb 0)
+  (setq ok
+    (vl-catch-all-apply
+      (function
+        (lambda ()
+          (mcp:snap-write f
+            (mcp:arr (list "H"
+              (mcp:obj (list (cons "dwg" (getvar "DWGNAME"))
+                             (cons "prefix" (getvar "DWGPREFIX"))
+                             (cons "insunits" (getvar "INSUNITS"))
+                             (cons "sid" mcp:*sid*)
+                             (cons "cdate" (getvar "CDATE"))
+                             (cons "acadver" (getvar "ACADVER")))))))
+          (setq r (tblnext "LAYER" T))
+          (while r (mcp:snap-write f (mcp:arr (list "L" r))) (setq r (tblnext "LAYER")))
+          (setq e (entnext))
+          (while e
+            (mcp:snap-write f (mcp:arr (list "E" nil (entget e))))
+            (setq n (1+ n) e (entnext e)))
+          (if blocks
+            (progn
+              (setq r (tblnext "BLOCK" T))
+              (while r
+                (setq name (cdr (assoc 2 r)))
+                (if (and (= 0 (logand (cdr (assoc 70 r)) 4))   ; xref degil
+                         (not (wcmatch name "`*D*")))           ; olcu bloklari degil
+                  (progn
+                    (mcp:snap-write f (mcp:arr (list "B" name
+                      (vl-remove-if (function (lambda (p) (member (car p) '(-1 -2)))) r))))
+                    (setq e (cdr (assoc -2 r)))
+                    (while e
+                      (mcp:snap-write f (mcp:arr (list "E" name (entget e))))
+                      (setq nb (1+ nb) e (entnext e)))))
+                (setq r (tblnext "BLOCK")))))))
+    nil))
+  (close f)
+  (if (vl-catch-all-error-p ok) (mcp:fail (vl-catch-all-error-message ok)))
+  (mcp:obj (list (cons "path" path) (cons "entities" n) (cons "block_entities" nb))))
 
 ;;; ---- Gorunum / dosya / genel ----
 
