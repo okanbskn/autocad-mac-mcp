@@ -68,19 +68,34 @@ claude mcp add autocad -- python3 ~/autocad-mac-mcp/autocad_mcp_server.py
 | `add_text`, `add_mtext`, `add_dimension` | Yazı ve ölçü ekler |
 | `list_entities`, `get_entity` | Nesneleri listeler (tip, katman ve pencere filtresiyle; yazıların metni, blokların adı dahil), bir nesnenin DXF verisini getirir |
 | `move_entities`, `copy_entities`, `rotate_entities`, `scale_entities` | Nesneleri taşır, kopyalar, döndürür, ölçekler |
-| `change_properties`, `delete_entities` | Nesnenin katmanını/rengini değiştirir, nesneyi siler |
+| `change_properties`, `delete_entities` | Nesnenin katmanını/rengini değiştirir, nesneyi siler (`dry_run: true` silmeden neyin silineceğini gösterir) |
 | `list_blocks`, `insert_block`, `get_block_attributes`, `set_block_attributes` | Blokları listeler, öznitelikleriyle blok ekler, öznitelikleri okur ve değiştirir |
 | `add_hatch` | Sınır nesnelerine veya bir iç noktaya tarama ekler (ANSI31, AR-CONC, SOLID…) |
 | `offset_entity`, `mirror_entities`, `array_rectangular`, `array_polar` | Ofset, ayna, dikdörtgen ve kutupsal dizi |
 | `measure_area` | Kapalı nesnelerin alanını ve çevresini ölçer (m² ve m karşılığıyla) |
 | `set_text` | Yazının veya blok özniteliğinin metnini değiştirir |
 | `zoom_extents`, `zoom_window`, `capture_view` | Görünümü sığdırır, bir alana yaklaşır, AutoCAD penceresinin ekran görüntüsünü alır |
-| `batch` | Birden çok aracı tek seferde çalıştırır: AutoCAD bir kez öne gelir, tamamı tek `U` ile geri alınır |
+| `batch` | Birden çok aracı tek seferde çalıştırır. `atomic: true` ilk hatada durur ve her şeyi geri alır; `dry_run: true` yalnız doğrular ve üretilecek LISP'i gösterir |
+| `undo` | Bu sunucunun yaptığı son N değişikliği geri alır (her araç çağrısı veya batch bir adımdır) |
 | `save_drawing` | Çizimi kaydeder |
 | `run_command` | Herhangi bir AutoCAD komutunu çalıştırır |
 | `execute_lisp` | Serbest AutoLISP kodu çalıştırır |
 
 Açılar derece cinsindendir. Noktalar `[x, y]` veya `[x, y, z]` biçimindedir. Çizim araçları oluşturulan nesnenin **handle**'ını döner; düzenleme araçları bu handle'larla çalışır.
+
+## Güvenlik ve geri alma
+
+- **Çizimi değiştiren her çağrı geri alınabilir.** Köprü çağrıdan önce bir `UNDO Mark` koyar; `undo` aracı `UNDO Back` ile o işarete döner. Yalnız bu sunucunun bu çizimde yaptığı değişiklikler geri alınabilir; işaretten sonra elle yaptıklarınız da geri alınır.
+- **Hatalı çağrı iz bırakmaz.** Değişiklik yapan bir çağrı yarıda hata verirse yaptıkları otomatik geri alınır. `atomic: true` ile `batch` için de aynısı geçerli.
+- **Yineleme (redo) yok.** AutoCAD for Mac'te `REDO`, `UNDO Back` sonrasında çalışmıyor; işlemi tekrar yaptırın.
+- **Salt okunur mod.** `ACAD_MCP_READ_ONLY=1` ile yalnız çizimi değiştirmeyen araçlar sunulur.
+- **Araç işaretleri.** Her araç `readOnlyHint` / `destructiveHint` / `idempotentHint` bildirir; istemciler yıkıcı çağrılardan önce onay isteyebilir.
+
+## Kaynaklar ve hazır komutlar
+
+- Kaynaklar: `acad://drawing/info`, `acad://drawing/layers`, `acad://drawing/blocks` (JSON).
+- Hazır komutlar: `metraj`, `cizim_kontrolu`, `oda_alanlari`.
+- İstemci `progressToken` verirse uzun beklemelerde `notifications/progress` gönderilir.
 
 ## Ayarlar (ortam değişkenleri)
 
@@ -89,6 +104,7 @@ Açılar derece cinsindendir. Noktalar `[x, y]` veya `[x, y, z]` biçimindedir. 
 | `ACAD_MCP_DIR` | `~/acad-mcp` | Köprü klasörü. Değiştirirseniz AutoCAD tarafında da aynı değer görünmelidir. |
 | `ACAD_MCP_TIMEOUT` | `30` | Yanıt için beklenecek süre (saniye) |
 | `ACAD_MCP_DISABLE_RAW` | — | `1` yapılırsa `execute_lisp` ve `run_command` kapatılır |
+| `ACAD_MCP_READ_ONLY` | — | `1` yapılırsa yalnız çizimi değiştirmeyen araçlar sunulur |
 | `ACAD_MCP_RESTORE_FOCUS` | — | `1` yapılırsa her işlemden sonra önceki uygulamaya geri dönülür |
 | `ACAD_MCP_APP_ID` | `com.autodesk.AutoCAD2027` | Farklı bir AutoCAD sürümü için paket kimliği |
 
