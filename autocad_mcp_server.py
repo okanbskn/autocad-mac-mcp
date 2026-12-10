@@ -14,6 +14,7 @@ Ortam degiskenleri:
   ACAD_MCP_DISABLE_RAW  "1" ise execute_lisp ve run_command araclari kapatilir
   ACAD_MCP_APP_ID       AutoCAD paket kimligi (varsayilan: com.autodesk.AutoCAD2027)
   ACAD_MCP_RESTORE_FOCUS "1" ise islemden sonra onceki uygulamaya geri doner
+  ACAD_MCP_READ_ONLY    "1" ise yalnizca cizimi degistirmeyen araclar sunulur
 """
 
 import itertools
@@ -25,7 +26,7 @@ import time
 from pathlib import Path
 
 SERVER_NAME = "autocad-mac"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL = "2025-06-18"
 
 BRIDGE_DIR = Path(os.environ.get("ACAD_MCP_DIR") or (Path.home() / "acad-mcp"))
@@ -34,12 +35,31 @@ DISABLE_RAW = os.environ.get("ACAD_MCP_DISABLE_RAW") == "1"
 APP_ID = os.environ.get("ACAD_MCP_APP_ID", "com.autodesk.AutoCAD2027")
 RESTORE_FOCUS = os.environ.get("ACAD_MCP_RESTORE_FOCUS") == "1"
 NO_TRIGGER = os.environ.get("ACAD_MCP_NO_TRIGGER") == "1"  # test icin
+READ_ONLY = os.environ.get("ACAD_MCP_READ_ONLY") == "1"
+
+# Bu sunucunun koydugu geri alma isaretleri (en yenisi sonda).
+# (Yineleme yok: AutoCAD for Mac'te REDO, UNDO Back sonrasinda calismiyor.)
+UNDO_STACK = []
+# Su an islenen tools/call istegine ait ilerleme jetonu (MCP progressToken)
+_progress = {"token": None}
 
 _counter = itertools.count(1)
 
 
 def log(*args):
     print("[autocad-mcp]", *args, file=sys.stderr, flush=True)
+
+
+def notify(method, params):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params},
+                                ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def progress(value, message):
+    if _progress["token"] is not None:
+        notify("notifications/progress", {"progressToken": _progress["token"],
+                                          "progress": value, "message": message})
 
 
 # --------------------------------------------------------------------------
@@ -152,18 +172,22 @@ on run argv
         delay 0.1
         key code 53
         key code 53
-        keystroke "MCPRUN"
-        key code 36
+        repeat with i from 2 to count of argv
+            keystroke (item i of argv)
+            key code 36
+            delay 0.15
+        end repeat
     end tell
     return prevId
 end run
 '''
 
 
-def trigger_acad():
-    """AutoCAD'e MCPRUN yazdirir. Onceki on plandaki uygulamanin id'sini doner."""
+def trigger_acad(lines=("MCPRUN",)):
+    """AutoCAD komut satirina satirlari (varsayilan MCPRUN) yazdirir.
+    Onceki on plandaki uygulamanin id'sini doner."""
     try:
-        p = subprocess.run(["osascript", "-e", TRIGGER_SCRIPT, APP_ID],
+        p = subprocess.run(["osascript", "-e", TRIGGER_SCRIPT, APP_ID] + list(lines),
                            capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
         raise BridgeError("AutoCAD tetiklenemedi (osascript zaman asimi).")
@@ -188,7 +212,19 @@ def restore_focus(prev_id):
 
 
 def send_to_acad(form, timeout=None):
+    """Istegi calistirir; hata varsa BridgeError atar, yoksa sonucu doner."""
+    payload = exchange(form, timeout)
+    if not payload.get("ok"):
+        raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
+    return payload.get("result")
+
+
+def exchange(form, timeout=None, mark=False):
+    """Istegi calistirir ve AutoCAD'in tam yanitini (ok/result/error/dwg/sid/marked) doner.
+    mark=True ise once bir geri alma isareti konur (cizimi degistiren cagrilar icin)."""
     timeout = TIMEOUT if timeout is None else timeout
+    if mark:
+        form = "(progn (mcp:mark) %s)" % form
     BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
 
     if not (BRIDGE_DIR / "status.txt").exists():
@@ -225,7 +261,11 @@ def _wait_result(req, res, timeout):
     start = time.time()
     deadline = start + timeout
     retries = [t for t in RETRIGGER_AFTER if t < timeout]
+    next_progress = start + 2
     while time.time() < deadline:
+        if time.time() >= next_progress:
+            next_progress += 2
+            progress(round(time.time() - start, 1), "AutoCAD yaniti bekleniyor")
         # Tus vurusu kaybolduysa (AutoCAD one gelmeden yazildi, baska uygulama odagi aldi vb.)
         # istek dosyasi yerinde durur; MCPRUN'u yeniden yazdir. Bos MCPRUN zararsizdir.
         if retries and not NO_TRIGGER and time.time() - start >= retries[0]:
@@ -233,6 +273,7 @@ def _wait_result(req, res, timeout):
             if req.exists():
                 try:
                     trigger_acad()
+                    progress(round(time.time() - start, 1), "AutoCAD yeniden tetiklendi")
                 except BridgeError:
                     pass
         if res.exists():
@@ -247,9 +288,7 @@ def _wait_result(req, res, timeout):
                 res.unlink()
             except OSError:
                 pass
-            if not payload.get("ok"):
-                raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
-            return payload.get("result")
+            return payload
         time.sleep(0.05)
 
     # Islenmemis istegi geri al ki sonradan beklenmedik sekilde calismasin
@@ -361,9 +400,12 @@ TOOLS = [
     tool("get_entity", "Bir nesnenin tum DXF verisini doner (koordinatlar, ozellikler).",
          {"handle": {"type": "string"}}, ["handle"],
          lambda a: (handles([a["handle"]]), call("mcp:get", lisp_str(a["handle"])))[1]),
-    tool("delete_entities", "Handle'lari verilen nesneleri siler.",
-         {"handles": HANDLES}, ["handles"],
-         lambda a: call("mcp:delete", handles(a["handles"]))),
+    tool("delete_entities",
+         "Handle'lari verilen nesneleri siler. dry_run=true ise silmez; hangi nesnelerin "
+         "(tip, katman) silinecegini ve bulunamayan handle'lari doner.",
+         {"handles": HANDLES, "dry_run": {"type": "boolean", "default": False}}, ["handles"],
+         lambda a: call("mcp:describe" if a.get("dry_run") else "mcp:delete",
+                        handles(a["handles"]))),
     tool("move_entities", "Nesneleri 'from' noktasindan 'to' noktasina tasir.",
          {"handles": HANDLES, "from": PT, "to": PT}, ["handles", "from", "to"],
          lambda a: call("mcp:move", handles(a["handles"]), point(a["from"]), point(a["to"]))),
@@ -480,14 +522,18 @@ TOOLS = [
 # Python tarafinda calisan araclar (tek bir LISP ifadesine donusmeyenler)
 TOOLS += [
     tool("batch",
-         "Birden fazla araci TEK seferde calistirir: AutoCAD bir kez one gelir ve tumu AutoCAD'de tek "
-         "geri alma (U) adimi olur. operations: [{\"tool\": \"draw_line\", \"arguments\": {...}}, ...]. "
-         "Bir adim hata verse de digerleri calisir; her adimin ok/result/error bilgisini doner. "
-         "batch ve capture_view icinde kullanilamaz.",
+         "Birden fazla araci TEK seferde calistirir: AutoCAD bir kez one gelir ve tumu tek "
+         "geri alma adimi olur (undo ile birlikte geri alinir). operations: [{\"tool\": \"draw_line\", "
+         "\"arguments\": {...}}, ...]. Varsayilan olarak bir adim hata verse de digerleri calisir. "
+         "atomic=true ise ilk hatada durur ve o ana kadar yapilan her sey geri alinir. dry_run=true "
+         "ise hicbir sey calistirmaz; adimlari dogrulayip uretilecek LISP ifadelerini doner. "
+         "batch, capture_view ve undo icinde kullanilamaz.",
          {"operations": {"type": "array", "minItems": 1, "items": {
              "type": "object",
              "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
-             "required": ["tool"]}}},
+             "required": ["tool"]}},
+          "atomic": {"type": "boolean", "default": False},
+          "dry_run": {"type": "boolean", "default": False}},
          ["operations"], None, timeout=300),
     tool("capture_view",
          "AutoCAD penceresinin ekran goruntusunu PNG olarak doner (sonucu gormek icin). Istenirse once "
@@ -496,14 +542,45 @@ TOOLS += [
                      "description": "Istege bagli [[x1,y1],[x2,y2]]: once bu alana zoom"},
           "max_size": {"type": "integer", "default": 1600, "minimum": 400, "maximum": 3000}},
          [], None),
+    tool("undo",
+         "Bu MCP sunucusunun yaptigi son degisiklik(ler)i geri alir (her arac cagrisi veya batch bir "
+         "adimdir). AutoCAD'de UNDO Back ile o cagridan once konan isarete doner: o isaretten sonra "
+         "elle yapilan degisiklikler de geri alinir. Yalnizca bu sunucunun bu cizimde yaptigi "
+         "islemler geri alinabilir. Yineleme (redo) yoktur: geri alinan islem tekrar yapilmalidir.",
+         {"steps": {"type": "integer", "minimum": 1, "maximum": 50, "default": 1}}, [], None),
 ]
 
-TOOL_MAP = {t["name"]: t for t in TOOLS if not (DISABLE_RAW and t["_raw"])}
-NO_BATCH = {"batch", "capture_view"}
+# Cizimi degistirmeyen araclar (gorunum degistirenler dahil)
+READ_ONLY_TOOLS = {"ping", "get_drawing_info", "list_layers", "list_entities", "get_entity",
+                   "list_blocks", "get_block_attributes", "measure_area", "zoom_extents",
+                   "zoom_window", "capture_view"}
+# Var olan veriyi degistiren/silen araclar
+DESTRUCTIVE_TOOLS = {"delete_entities", "move_entities", "rotate_entities", "scale_entities",
+                     "change_properties", "set_text", "set_block_attributes", "mirror_entities",
+                     "save_drawing", "run_command", "execute_lisp", "undo", "batch"}
+IDEMPOTENT_TOOLS = READ_ONLY_TOOLS | {"create_layer", "set_current_layer", "change_properties",
+                                      "set_text", "set_block_attributes", "save_drawing"}
+NO_BATCH = {"batch", "capture_view", "undo"}
+
+for _t in TOOLS:
+    _n = _t["name"]
+    _t["annotations"] = {
+        "readOnlyHint": _n in READ_ONLY_TOOLS,
+        "destructiveHint": _n in DESTRUCTIVE_TOOLS,
+        "idempotentHint": _n in IDEMPOTENT_TOOLS,
+        "openWorldHint": False,
+    }
+
+TOOL_MAP = {t["name"]: t for t in TOOLS
+            if not (DISABLE_RAW and t["_raw"])
+            and not (READ_ONLY and t["name"] not in READ_ONLY_TOOLS | {"batch"})}
 
 
-def public_tools():
-    return [{k: v for k, v in t.items() if not k.startswith("_")} for t in TOOL_MAP.values()]
+def is_mutating(name, args):
+    if name == "batch":
+        return any(is_mutating(op.get("tool"), op.get("arguments") or {})
+                   for op in (args.get("operations") or []))
+    return name not in READ_ONLY_TOOLS and not (args or {}).get("dry_run")
 
 
 def build_form(name, args):
@@ -513,21 +590,105 @@ def build_form(name, args):
     return t["_build"](args or {})
 
 
+def rollback():
+    """Son geri alma isaretine doner (hatali bir cagrinin yarim kalan degisikliklerini siler)."""
+    time.sleep(0.4)  # MCPRUN'un tamamen bitmesini bekle
+    trigger_acad(["_.UNDO", "_B"])
+    time.sleep(0.4)
+
+
+def run_changing(label, form, timeout, partial_ok=False):
+    """Cizimi degistiren bir istegi geri alma isaretiyle calistirir.
+    Hata olursa yaptigi her seyi geri alir. Basarili olursa undo yigitina ekler."""
+    payload = exchange(form, timeout, mark=True)
+    if not payload.get("ok"):
+        if payload.get("marked") and not NO_TRIGGER:
+            rollback()
+            raise BridgeError("AutoCAD hatasi: %s (bu cagrinin yaptigi degisiklikler geri alindi)"
+                              % payload.get("error"))
+        raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
+    if payload.get("marked"):
+        UNDO_STACK.append({"label": label, "dwg": payload.get("dwg"), "sid": payload.get("sid")})
+        del UNDO_STACK[:-200]
+    return payload.get("result")
+
+
 def run_batch(args):
     ops = args.get("operations") or []
+    atomic = bool(args.get("atomic"))
     forms = []
     for i, op in enumerate(ops, 1):
         name = op.get("tool")
         if name in NO_BATCH:
             raise ValueError("%d. adim: %s toplu islemde kullanilamaz" % (i, name))
+        if READ_ONLY and is_mutating(name, op.get("arguments") or {}):
+            raise ValueError("%d. adim: %s salt okunur modda kullanilamaz" % (i, name))
         try:
             forms.append(build_form(name, op.get("arguments")))
         except (KeyError, ValueError, TypeError, BridgeError) as e:
             raise ValueError("%d. adim (%s) gecersiz: %s" % (i, name, e))
-    form = "(mcp:arr (list\n" + "\n".join("(mcp:try (quote %s))" % f for f in forms) + "))"
-    results = send_to_acad(form, TOOL_MAP["batch"]["_timeout"])
+    if args.get("dry_run"):
+        out = [{"step": i, "tool": op.get("tool"), "lisp": f}
+               for i, (op, f) in enumerate(zip(ops, forms), 1)]
+        return [{"type": "text", "text": json.dumps(
+            {"dry_run": True, "valid": True, "steps": out}, ensure_ascii=False, indent=2)}]
+    if atomic:
+        form = "(mcp:batch-atomic (list\n" + "\n".join("(quote %s)" % f for f in forms) + "))"
+    else:
+        form = "(mcp:arr (list\n" + "\n".join("(mcp:try (quote %s))" % f for f in forms) + "))"
+    timeout = TOOL_MAP["batch"]["_timeout"]
+    label = "batch: " + ", ".join(op.get("tool") or "?" for op in ops)[:200]
+    if is_mutating("batch", args):
+        payload = exchange(form, timeout, mark=True)
+    else:
+        payload = exchange(form, timeout)
+    if not payload.get("ok"):
+        if payload.get("marked") and not NO_TRIGGER:
+            rollback()
+        raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
+    results = payload.get("result") or []
     out = [{"step": i, "tool": op.get("tool"), **r} for i, (op, r) in enumerate(zip(ops, results), 1)]
-    return [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=2)}]
+    failed = any(not r.get("ok") for r in results)
+    summary = {"steps": out}
+    if atomic and failed:
+        if payload.get("marked") and not NO_TRIGGER:
+            rollback()
+        summary["rolled_back"] = True
+        summary["note"] = "Bir adim basarisiz oldu; atomic=true oldugu icin tum degisiklikler geri alindi."
+    elif payload.get("marked"):
+        UNDO_STACK.append({"label": label, "dwg": payload.get("dwg"), "sid": payload.get("sid")})
+    return [{"type": "text", "text": json.dumps(summary if atomic else out,
+                                                ensure_ascii=False, indent=2)}]
+
+
+def run_undo(args):
+    steps = int(args.get("steps", 1))
+    if steps < 1:
+        raise ValueError("steps en az 1 olmali")
+    if not UNDO_STACK:
+        raise BridgeError("Geri alinacak bir MCP islemi yok (bu sunucu oturumunda cizim degistirilmedi).")
+    # Hangi cizimdeyiz? (salt okunur istek; isaret koymaz)
+    payload = exchange("(mcp:ping)")
+    dwg, sid = payload.get("dwg"), payload.get("sid")
+    avail = 0
+    for e in reversed(UNDO_STACK):
+        if e["dwg"] == dwg and e["sid"] == sid:
+            avail += 1
+        else:
+            break
+    if avail == 0:
+        raise BridgeError("Son MCP islemleri baska bir cizimde ya da cizim yeniden acildi (%s); "
+                          "geri alma isaretleri bu cizimde yok." % dwg)
+    if steps > avail:
+        raise BridgeError("Bu cizimde geri alinabilecek %d MCP islemi var, %d istendi." % (avail, steps))
+    if not NO_TRIGGER:
+        time.sleep(0.4)
+        trigger_acad(["_.UNDO", "_B"] * steps)
+        time.sleep(0.3)
+    undone = [UNDO_STACK.pop() for _ in range(steps)]
+    return [{"type": "text", "text": json.dumps(
+        {"undone": [e["label"] for e in undone], "drawing": dwg,
+         "remaining": avail - steps}, ensure_ascii=False, indent=2)}]
 
 
 WINDOW_BOUNDS_SCRIPT = r'''
@@ -581,15 +742,89 @@ def capture_view(args):
 
 def run_tool(name, args):
     args = args or {}
-    if name == "batch" and "batch" in TOOL_MAP:
+    if name not in TOOL_MAP:
+        if READ_ONLY:
+            raise BridgeError("%s araci salt okunur modda (ACAD_MCP_READ_ONLY=1) kapali." % name)
+        raise BridgeError("Bilinmeyen arac: %s" % name)
+    if name == "batch":
         return run_batch(args)
     if name == "capture_view":
         return capture_view(args)
-    t = TOOL_MAP.get(name)
-    if t is None:
-        raise BridgeError("Bilinmeyen arac: %s" % name)
-    result = send_to_acad(build_form(name, args), t["_timeout"])
+    if name == "undo":
+        return run_undo(args)
+    t = TOOL_MAP[name]
+    form = build_form(name, args)
+    if is_mutating(name, args):
+        result = run_changing(name, form, t["_timeout"])
+    else:
+        result = send_to_acad(form, t["_timeout"])
     return [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}]
+
+
+# --------------------------------------------------------------------------
+# MCP kaynaklari ve hazir komutlar (prompts)
+# --------------------------------------------------------------------------
+
+RESOURCES = [
+    {"uri": "acad://drawing/info", "name": "drawing-info", "title": "Acik cizim bilgileri",
+     "description": "Dosya adi, birimler, sinirlar, nesne ve katman sayilari",
+     "mimeType": "application/json", "_form": "(mcp:info)"},
+    {"uri": "acad://drawing/layers", "name": "layers", "title": "Katmanlar",
+     "description": "Tum katmanlar; renk, cizgi tipi, acik/donuk/kilitli",
+     "mimeType": "application/json", "_form": "(mcp:layers)"},
+    {"uri": "acad://drawing/blocks", "name": "blocks", "title": "Bloklar",
+     "description": "Isimli bloklar, oznitelik durumu ve kullanim sayisi",
+     "mimeType": "application/json", "_form": "(mcp:blocks nil)"},
+]
+
+PROMPTS = [
+    {"name": "metraj", "title": "Metraj cikar",
+     "description": "Cizimdeki nesnelerden uzunluk, alan ve adet metraji cikarir.",
+     "arguments": [{"name": "kapsam", "description": "Katman adi/deseni veya alan tarifi (bos: tum cizim)",
+                    "required": False}],
+     "_text": ("AutoCAD'deki acik cizimden metraj cikar{kapsam}. Once get_drawing_info ile birimi ogren, "
+               "list_layers ve list_entities ile ilgili nesneleri bul. Kapali nesnelerin alanini "
+               "measure_area ile olc, bloklari ada gore say, cizgi/polyline uzunluklarini topla. "
+               "Sonucu kalem, birim, miktar sutunlu bir tablo olarak ver; varsayimlarini belirt. "
+               "Cizimi degistirme.")},
+    {"name": "cizim_kontrolu", "title": "Cizim kalite kontrolu",
+     "description": "Katman duzeni, 0 katmanindaki nesneler, bos katmanlar gibi sorunlari raporlar.",
+     "arguments": [],
+     "_text": ("AutoCAD'deki acik cizimi kalite acisindan kontrol et: 0 katmanindaki nesneler, hic "
+               "kullanilmayan katmanlar, Defpoints'teki gorunur nesneler, kapanmamis olmasi gereken "
+               "polylinelar, cakisik kopya nesneler ve tutarsiz yazi yukseklikleri. Yalnizca okuma "
+               "araclari kullan; bulgulari handle ve konum vererek oncelik sirasiyla listele.")},
+    {"name": "oda_alanlari", "title": "Oda alanlari",
+     "description": "Plandaki odalarin adlarini ve alanlarini cikarir.",
+     "arguments": [{"name": "plan", "description": "Hangi plan (or. zemin kat 1/50)", "required": False}],
+     "_text": ("AutoCAD'deki acik cizimde{plan} odalarin adlarini ve alanlarini cikar. Oda adi ve alan "
+               "yazilarini list_entities ile oku; alan yazisi yoksa kapali sinirlari measure_area ile "
+               "olc. Odalari alan buyuklugune gore tablo halinde ver ve toplami yaz. Cizimi degistirme.")},
+]
+
+
+def read_resource(uri):
+    r = next((r for r in RESOURCES if r["uri"] == uri), None)
+    if r is None:
+        raise BridgeError("Bilinmeyen kaynak: %s" % uri)
+    data = send_to_acad(r["_form"])
+    return {"contents": [{"uri": uri, "mimeType": r["mimeType"],
+                          "text": json.dumps(data, ensure_ascii=False, indent=2)}]}
+
+
+def get_prompt(name, args):
+    p = next((p for p in PROMPTS if p["name"] == name), None)
+    if p is None:
+        raise BridgeError("Bilinmeyen hazir komut: %s" % name)
+    args = args or {}
+    fill = {a["name"]: (" (%s)" % args[a["name"]] if args.get(a["name"]) else "")
+            for a in p["arguments"]}
+    return {"description": p["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": p["_text"].format(**fill)}}]}
+
+
+def public(items):
+    return [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
 
 
 # --------------------------------------------------------------------------
@@ -615,24 +850,47 @@ def handle(msg):
     if method == "initialize":
         reply(msg_id, {
             "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {"tools": {"listChanged": False},
+                             "resources": {"listChanged": False, "subscribe": False},
+                             "prompts": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
                 "AutoCAD for Mac'e acad-mcp.lsp koprusu ile baglanir. Koordinatlar cizim "
                 "birimindedir (get_drawing_info -> units). Olusturma araclari nesne handle'i "
                 "doner; duzenleme araclari bu handle'lari kullanir. Her cagri AutoCAD'i one "
-                "getirir; mumkunse islemleri az sayida cagriya toplayin."),
+                "getirir; mumkunse islemleri batch ile az sayida cagriya toplayin. Cizimi degistiren "
+                "her cagri geri alinabilir (undo)." + (" SALT OKUNUR MOD: cizim degistirilemez."
+                                                     if READ_ONLY else "")),
         })
     elif method == "tools/list":
-        reply(msg_id, {"tools": public_tools()})
+        reply(msg_id, {"tools": public(TOOL_MAP.values())})
     elif method == "tools/call":
         name = params.get("name")
+        _progress["token"] = (params.get("_meta") or {}).get("progressToken")
         try:
             content = run_tool(name, params.get("arguments"))
             reply(msg_id, {"content": content, "isError": False})
         except (BridgeError, ValueError, KeyError, TypeError) as e:
             msg_txt = str(e) if not isinstance(e, KeyError) else "Eksik parametre: %s" % e
             reply(msg_id, {"content": [{"type": "text", "text": msg_txt}], "isError": True})
+        finally:
+            _progress["token"] = None
+    elif method == "resources/list":
+        reply(msg_id, {"resources": public(RESOURCES)})
+    elif method == "resources/templates/list":
+        reply(msg_id, {"resourceTemplates": []})
+    elif method == "resources/read":
+        try:
+            reply(msg_id, read_resource(params.get("uri")))
+        except BridgeError as e:
+            reply(msg_id, error={"code": -32002, "message": str(e)})
+    elif method == "prompts/list":
+        reply(msg_id, {"prompts": public(PROMPTS)})
+    elif method == "prompts/get":
+        try:
+            reply(msg_id, get_prompt(params.get("name"), params.get("arguments")))
+        except BridgeError as e:
+            reply(msg_id, error={"code": -32602, "message": str(e)})
     elif method == "ping":
         reply(msg_id, {})
     elif is_request:

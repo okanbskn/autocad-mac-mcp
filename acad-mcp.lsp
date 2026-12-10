@@ -14,8 +14,12 @@
 ;;;  Klasor: ACAD_MCP_DIR ortam degiskeni, yoksa $HOME/acad-mcp
 ;;; ==========================================================================
 
-(setq mcp:*version* "1.0.0")
+(setq mcp:*version* "1.1.0")
 (setq mcp:*err* nil)
+(setq mcp:*marked* nil)
+;; Bu yuklemeye ozgu kimlik: cizim kapatilip acilinca degisir, boylece sunucu
+;; eski geri alma isaretlerine guvenmez.
+(setq mcp:*sid* (strcat (rtos (getvar "DATE") 2 8) "-" (itoa (getvar "MILLISECS"))))
 
 ;;; --------------------------------------------------------------------------
 ;;;  Klasor / dosya yardimcilari
@@ -415,6 +419,29 @@
 
 ;;; ---- Duzenleme ----
 
+;; Geri alma isareti: degistiren her istekten once konur. Sunucunun undo araci
+;; UNDO Back ile bu isarete doner. UNDO kapaliysa / "One" modundaysa nil.
+(defun mcp:mark (/ uc)
+  (setq uc (getvar "UNDOCTL"))
+  (if (and (= 1 (logand uc 1)) (= 0 (logand uc 2)))
+    (progn
+      (mcp:with-cmd (function (lambda () (command "_.UNDO" "_M"))))
+      (setq mcp:*marked* T))
+    nil))
+
+;; Silmeden once onizleme: handle'larin neye karsilik geldigini doner, dokunmaz.
+(defun mcp:describe (handles / e d out)
+  (foreach h handles
+    (setq e (handent h) d (if e (entget e)))
+    (setq out
+      (cons
+        (if d
+          (mcp:obj (list (cons "handle" h) (cons "exists" T)
+                         (cons "type" (cdr (assoc 0 d))) (cons "layer" (cdr (assoc 8 d)))))
+          (mcp:obj (list (cons "handle" h) (cons "exists" 'mcp:false))))
+        out)))
+  (mcp:arr (reverse out)))
+
 (defun mcp:delete (handles / n)
   (setq n 0)
   (foreach h handles (entdel (mcp:ent h)) (setq n (1+ n)))
@@ -671,13 +698,29 @@
 
 ;;; ---- Toplu islem ----
 
-(defun mcp:try (form / r)
+(defun mcp:try (form / r e out)
   (setq mcp:*err* nil
         r (vl-catch-all-apply 'eval (list form)))
-  (if (or (vl-catch-all-error-p r) mcp:*err*)
-    (mcp:obj (list (cons "ok" 'mcp:false)
-                   (cons "error" (if mcp:*err* mcp:*err* (vl-catch-all-error-message r)))))
-    (mcp:obj (list (cons "ok" T) (cons "result" r)))))
+  (setq out
+    (if (or (vl-catch-all-error-p r) mcp:*err*)
+      (mcp:obj (list (cons "ok" 'mcp:false)
+                     (cons "error" (if mcp:*err* mcp:*err* (vl-catch-all-error-message r)))))
+      (mcp:obj (list (cons "ok" T) (cons "result" r)))))
+  ;; Hata bu adimda raporlandi; toplu islemin genel sonucunu bozmasin.
+  (setq mcp:*err* nil)
+  out)
+
+;; Atomik toplu islem: ilk hatada durur, kalan adimlari "skipped" isaretler.
+;; Geri sarma (UNDO Back) sunucu tarafindan yapilir.
+(defun mcp:batch-atomic (forms / out r stop)
+  (foreach f forms
+    (if stop
+      (setq out (cons (mcp:obj (list (cons "ok" 'mcp:false) (cons "skipped" T))) out))
+      (progn
+        (setq r (mcp:try f))
+        (if (equal (cdr (assoc "ok" (cdr r))) 'mcp:false) (setq stop T))
+        (setq out (cons r out)))))
+  (mcp:arr (reverse out)))
 
 ;;; ---- Gorunum / dosya / genel ----
 
@@ -725,7 +768,7 @@
         path (strcat dir "/" name)
         txt  (mcp:read-file path))
   (vl-file-delete path)
-  (setq mcp:*err* nil)
+  (setq mcp:*err* nil mcp:*marked* nil)
   (setq res (vl-catch-all-apply 'mcp:eval-text (list txt)))
   ;; Komut iptali sonrasi (exit) bazen yutulur; mcp:fail'in biraktigi hatayi yine de raporla.
   (setq out
@@ -741,6 +784,11 @@
                                         (vl-catch-all-error-message js)))
                   "}")
           (strcat "{\"ok\":true,\"result\":" js "}")))))
+  ;; Her yanita cizim adi, yukleme kimligi ve geri alma isareti bilgisini ekle
+  (setq out (strcat (substr out 1 (1- (strlen out)))
+                    ",\"dwg\":" (mcp:json-str (getvar "DWGNAME"))
+                    ",\"sid\":" (mcp:json-str mcp:*sid*)
+                    ",\"marked\":" (if mcp:*marked* "true" "false") "}"))
   (setq tmp (strcat dir "/res-" id ".tmp"))
   (mcp:write-file tmp out)
   (vl-file-rename tmp (strcat dir "/res-" id ".json"))

@@ -62,19 +62,34 @@ Then ask the client to `ping` AutoCAD.
 | `add_text`, `add_mtext`, `add_dimension` | Text and dimensions |
 | `list_entities`, `get_entity` | List entities filtered by type, layer and window (with text contents and block names); raw DXF data of one entity |
 | `move_entities`, `copy_entities`, `rotate_entities`, `scale_entities` | Transformations |
-| `change_properties`, `delete_entities` | Change layer/color, delete |
+| `change_properties`, `delete_entities` | Change layer/color, delete (`dry_run: true` previews what would be deleted) |
 | `list_blocks`, `insert_block`, `get_block_attributes`, `set_block_attributes` | Blocks and attributes |
 | `add_hatch` | Hatch by boundary objects or by an inner point (ANSI31, AR-CONC, SOLID, …) |
 | `offset_entity`, `mirror_entities`, `array_rectangular`, `array_polar` | Offset, mirror, arrays |
 | `measure_area` | Area and perimeter of closed objects (also in m² / m when units are known) |
 | `set_text` | Change the text of TEXT, MTEXT or a block attribute |
 | `zoom_extents`, `zoom_window`, `capture_view` | View control and a screenshot of the AutoCAD window (lets the model see the result) |
-| `batch` | Run many tools in one trigger; one `U` undoes them all |
+| `batch` | Run many tools in one trigger. `atomic: true` stops at the first error and rolls everything back; `dry_run: true` only validates and returns the generated LISP |
+| `undo` | Undo the last N changes made by this server (each tool call or batch is one step) |
 | `save_drawing` | Save |
 | `run_command` | Run any AutoCAD command with arguments |
 | `execute_lisp` | Evaluate arbitrary AutoLISP |
 
 Angles are in degrees. Points are `[x, y]` or `[x, y, z]` in WCS (the bridge converts to the current UCS where AutoCAD commands need it; `run_command` points are taken as UCS). Drawing tools return the new entity's **handle**; editing tools take handles.
+
+## Safety and undo
+
+- **Every call that changes the drawing is undoable.** Before running it the bridge puts an `UNDO Mark`; the `undo` tool goes back to it with `UNDO Back`. Only changes made by this server in the current drawing session can be undone, and anything you did by hand after that mark is undone too.
+- **Failed calls leave nothing behind.** If a changing call errors half-way, its partial changes are rolled back automatically. `batch` with `atomic: true` does the same for the whole batch.
+- **No redo.** On AutoCAD for Mac `REDO` does not work after `UNDO Back`; repeat the call instead.
+- **Read-only mode.** With `ACAD_MCP_READ_ONLY=1` only tools that don't modify the drawing are offered.
+- **Tool annotations.** Every tool declares `readOnlyHint` / `destructiveHint` / `idempotentHint`, so clients can ask for confirmation before destructive calls.
+
+## Resources and prompts
+
+- Resources: `acad://drawing/info`, `acad://drawing/layers`, `acad://drawing/blocks` (JSON).
+- Prompts: `metraj` (quantity takeoff), `cizim_kontrolu` (drawing QA check), `oda_alanlari` (room areas).
+- Long waits send `notifications/progress` when the client provides a `progressToken`.
 
 ## Configuration
 
@@ -83,6 +98,7 @@ Angles are in degrees. Points are `[x, y]` or `[x, y, z]` in WCS (the bridge con
 | `ACAD_MCP_DIR` | `~/acad-mcp` | Bridge folder. If you change it, AutoCAD must see the same value. |
 | `ACAD_MCP_TIMEOUT` | `30` | Seconds to wait for a result |
 | `ACAD_MCP_DISABLE_RAW` | — | `1` disables `execute_lisp` and `run_command` |
+| `ACAD_MCP_READ_ONLY` | — | `1` offers only tools that don't modify the drawing |
 | `ACAD_MCP_RESTORE_FOCUS` | — | `1` switches back to the previous app after each call |
 | `ACAD_MCP_APP_ID` | `com.autodesk.AutoCAD2027` | Bundle id for another AutoCAD version |
 
