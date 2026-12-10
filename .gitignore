@@ -1,0 +1,14 @@
+# Drawings and project data never belong in this repo
+*.dwg
+*.dxf
+*.bak
+*.dwl
+*.dwl2
+*.png
+*.json
+work/
+# Python / macOS
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
