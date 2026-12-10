@@ -71,6 +71,8 @@ Then ask the client to `ping` AutoCAD.
 | `zoom_extents`, `zoom_window`, `capture_view` | View control and a screenshot of the AutoCAD window (lets the model see the result) |
 | `batch` | Run many tools in one trigger. `atomic: true` stops at the first error and rolls everything back; `dry_run: true` only validates and returns the generated LISP |
 | `undo` | Undo the last N changes made by this server (each tool call or batch is one step) |
+| `snapshot_drawing`, `load_dxf` | Load the open drawing (one AutoCAD call, nothing is saved) or an ASCII DXF file (no AutoCAD needed) into an in-memory model |
+| `snapshot_query`, `snapshot_summary` | Query / summarize that model without touching AutoCAD: filter by type, layer, block, text, window; lengths, closed areas, block attributes; group totals in m / m² |
 | `save_drawing` | Save |
 | `run_command` | Run any AutoCAD command with arguments |
 | `execute_lisp` | Evaluate arbitrary AutoLISP |
@@ -84,6 +86,16 @@ Angles are in degrees. Points are `[x, y]` or `[x, y, z]` in WCS (the bridge con
 - **No redo.** On AutoCAD for Mac `REDO` does not work after `UNDO Back`; repeat the call instead.
 - **Read-only mode.** With `ACAD_MCP_READ_ONLY=1` only tools that don't modify the drawing are offered.
 - **Tool annotations.** Every tool declares `readOnlyHint` / `destructiveHint` / `idempotentHint`, so clients can ask for confirmation before destructive calls.
+
+## Offline model (fast reading)
+
+Asking AutoCAD for entities one request at a time is slow. `snapshot_drawing` dumps the whole open drawing (entities, layers and block definitions) in a single `MCPRUN` to `~/acad-mcp/snapshot.ndjson` without saving or renaming the drawing. `load_dxf` reads a DXF file you give it instead. Both produce the same model, which `snapshot_query` and `snapshot_summary` search instantly.
+
+- Computed per entity: bounding box, length (lines, polylines incl. arcs/bulges, circles, arcs, ellipses; splines approximated) and area of closed shapes, cleaned MTEXT, block attributes.
+- Text search is case-insensitive and Turkish-aware (I/ı/İ/i).
+- DXF: ASCII only (R12–2018), old code pages such as `ANSI_1254` and `\U+XXXX` escapes are decoded. DWG is not read directly.
+- The model is a snapshot: take a new one after the drawing changes. Responses include its age.
+- `drawing_model.py` must stay next to `autocad_mcp_server.py`.
 
 ## Resources and prompts
 

@@ -77,6 +77,8 @@ claude mcp add autocad -- python3 ~/autocad-mac-mcp/autocad_mcp_server.py
 | `zoom_extents`, `zoom_window`, `capture_view` | Görünümü sığdırır, bir alana yaklaşır, AutoCAD penceresinin ekran görüntüsünü alır |
 | `batch` | Birden çok aracı tek seferde çalıştırır. `atomic: true` ilk hatada durur ve her şeyi geri alır; `dry_run: true` yalnız doğrular ve üretilecek LISP'i gösterir |
 | `undo` | Bu sunucunun yaptığı son N değişikliği geri alır (her araç çağrısı veya batch bir adımdır) |
+| `snapshot_drawing`, `load_dxf` | Açık çizimi (tek AutoCAD çağrısıyla, kaydetmeden) ya da bir ASCII DXF dosyasını (AutoCAD gerekmeden) belleğe yükler |
+| `snapshot_query`, `snapshot_summary` | Bellekteki modeli AutoCAD'e dokunmadan sorgular/özetler: tip, katman, blok, yazı, pencere filtresi; uzunluk, kapalı alan, blok öznitelikleri; grup toplamları m / m² |
 | `save_drawing` | Çizimi kaydeder |
 | `run_command` | Herhangi bir AutoCAD komutunu çalıştırır |
 | `execute_lisp` | Serbest AutoLISP kodu çalıştırır |
@@ -90,6 +92,16 @@ Açılar derece cinsindendir. Noktalar `[x, y]` veya `[x, y, z]` biçimindedir. 
 - **Yineleme (redo) yok.** AutoCAD for Mac'te `REDO`, `UNDO Back` sonrasında çalışmıyor; işlemi tekrar yaptırın.
 - **Salt okunur mod.** `ACAD_MCP_READ_ONLY=1` ile yalnız çizimi değiştirmeyen araçlar sunulur.
 - **Araç işaretleri.** Her araç `readOnlyHint` / `destructiveHint` / `idempotentHint` bildirir; istemciler yıkıcı çağrılardan önce onay isteyebilir.
+
+## Çevrimdışı model (hızlı okuma)
+
+AutoCAD'den nesneleri tek tek istemek yavaş. `snapshot_drawing` açık çizimin tamamını (nesneler, katmanlar, blok tanımları) tek `MCPRUN` ile `~/acad-mcp/snapshot.ndjson` dosyasına döker; çizim kaydedilmez, adı değişmez. `load_dxf` ise verdiğiniz DXF dosyasını okur. İkisi de aynı modeli üretir; `snapshot_query` ve `snapshot_summary` bu modeli anında sorgular.
+
+- Her nesne için hesaplananlar: sınır kutusu, uzunluk (çizgi, yaylı polyline, daire, yay, elips; spline yaklaşık) ve kapalı şekillerin alanı, temizlenmiş MTEXT, blok öznitelikleri.
+- Yazı araması büyük/küçük harf duyarsız ve Türkçe uyumlu (I/ı/İ/i).
+- DXF: yalnız ASCII (R12–2018); `ANSI_1254` gibi eski kod sayfaları ve `\U+XXXX` kaçışları çözülür. DWG doğrudan okunmaz.
+- Model bir anlık kopyadır: çizim değişince yenisini alın. Yanıtlarda kopyanın yaşı yazar.
+- `drawing_model.py`, `autocad_mcp_server.py` ile aynı klasörde durmalı.
 
 ## Kaynaklar ve hazır komutlar
 
