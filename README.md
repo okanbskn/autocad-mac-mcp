@@ -1,4 +1,4 @@
-# autocad-mac-mcp
+# AutoCAD for Mac MCP Server — connect Claude / AI to AutoCAD
 
 An [MCP](https://modelcontextprotocol.io) server that lets Claude (or any MCP client) draw, query and edit drawings in **AutoCAD for Mac** — using nothing but AutoLISP.
 
