@@ -1,4 +1,4 @@
-# AutoCAD 2027 for Mac — MCP Eklentisi (AutoLISP)
+# AutoCAD for Mac MCP Sunucusu — Claude / yapay zekâyı AutoCAD'e bağlayın
 
 *English: [README.md](README.md)*
 
