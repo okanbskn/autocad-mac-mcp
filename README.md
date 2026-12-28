@@ -81,8 +81,11 @@ Angles are in degrees. Points are `[x, y]` or `[x, y, z]` in WCS (the bridge con
 
 ## Safety and undo
 
-- **Every call that changes the drawing is undoable.** Before running it the bridge puts an `UNDO Mark`; the `undo` tool goes back to it with `UNDO Back`. Only changes made by this server in the current drawing session can be undone, and anything you did by hand after that mark is undone too.
+- **Every call that changes the drawing is undoable.** Before running it the bridge puts an `UNDO Mark`; the `undo` tool goes back to it with `UNDO Back`. Only changes made by this server in the current drawing session can be undone. If you edited the drawing by hand after that mark, or another MCP session changed it, `undo` stops and says so; `discard_manual: true` undoes your manual edits as well.
 - **Failed calls leave nothing behind.** If a changing call errors half-way, its partial changes are rolled back automatically. `batch` with `atomic: true` does the same for the whole batch.
+- **Existing files are not overwritten.** `save_drawing` fails if the target file exists; pass `overwrite: true` to replace it.
+- **Sessions take turns.** When several MCP sessions are open, their AutoCAD requests wait for each other.
+- **Misspelled parameters are errors**, not silently ignored.
 - **No redo.** On AutoCAD for Mac `REDO` does not work after `UNDO Back`; repeat the call instead.
 - **Read-only mode.** With `ACAD_MCP_READ_ONLY=1` only tools that don't modify the drawing are offered.
 - **Tool annotations.** Every tool declares `readOnlyHint` / `destructiveHint` / `idempotentHint`, so clients can ask for confirmation before destructive calls.
@@ -122,6 +125,10 @@ Asking AutoCAD for entities one request at a time is slow. `snapshot_drawing` du
 - Hatching by inner point temporarily pans the view to that point (AutoCAD can only pick visible areas) and then restores it.
 - **Security:** `execute_lisp` and `run_command` can do anything AutoCAD can, including deleting files. Set `ACAD_MCP_DISABLE_RAW=1` if you don't want that.
 - Saving an unsaved drawing needs a full path for `save_drawing`.
+
+## Tests
+
+`python3 -m unittest discover -s tests` runs without AutoCAD (a small fake stands in for it).
 
 ## License
 

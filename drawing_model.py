@@ -65,6 +65,36 @@ def _bulge_arc(p1, p2, b):
     return r * theta, math.copysign(seg, b)
 
 
+def _bulge_extremes(p1, p2, b):
+    """Bulge'li segmentin kiristen tasan en uc noktalari (0/90/180/270 derece)."""
+    if abs(b) < 1e-12 or p1 == p2:
+        return []
+    k = (1 - b * b) / (4 * b)
+    cx = (p1[0] + p2[0]) / 2 - k * (p2[1] - p1[1])
+    cy = (p1[1] + p2[1]) / 2 + k * (p2[0] - p1[0])
+    r = math.dist((cx, cy), p1)
+    a, z = (p1, p2) if b > 0 else (p2, p1)      # a'dan z'ye saat yonu tersine
+    start = math.atan2(a[1] - cy, a[0] - cx)
+    sweep = (math.atan2(z[1] - cy, z[0] - cx) - start) % (2 * math.pi)
+    return [[cx + r * x, cy + r * y] for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1))
+            if (math.atan2(y, x) - start) % (2 * math.pi) <= sweep]
+
+
+# Koordinatlari kendi duzleminde (OCS) saklanan nesneler; digerleri zaten dunya koordinatinda.
+OCS_TYPES = {"CIRCLE", "ARC", "LWPOLYLINE", "POLYLINE", "TEXT", "ATTRIB", "ATTDEF", "INSERT"}
+
+
+def _ocs_to_wcs(normal, elev):
+    """DXF 'arbitrary axis' kurali: [x, y] (OCS) -> [x, y] (dunya). Aynalanmis nesnelerde normal -Z'dir."""
+    n = math.sqrt(sum(c * c for c in normal))
+    nx, ny, nz = (c / n for c in normal)
+    ax = (nz, 0.0, -nx) if abs(nx) < 1 / 64 and abs(ny) < 1 / 64 else (-ny, nx, 0.0)
+    n = math.sqrt(sum(c * c for c in ax))
+    ax = tuple(c / n for c in ax)
+    ay = (ny * ax[2] - nz * ax[1], nz * ax[0] - nx * ax[2])
+    return lambda p: [p[0] * ax[0] + p[1] * ay[0] + elev * nx, p[0] * ax[1] + p[1] * ay[1] + elev * ny]
+
+
 def poly_metrics(verts, bulges, closed):
     """Polyline uzunlugu ve (kapaliysa) alani; bulge'li yaylar dahil."""
     n = len(verts)
@@ -211,13 +241,38 @@ class Entity:
             self.extra["pattern"] = _first(c, 2)
         if self.bbox is None and self.point:
             self.bbox = [self.point[0], self.point[1], self.point[0], self.point[1]]
+        if t != "POLYLINE":                     # POLYLINE koseleri sonra gelir: finish_polyline
+            self._to_world()
+
+    def _to_world(self):
+        normal = _first(self.codes, 210)
+        if self.type not in OCS_TYPES or not normal or (
+                abs(normal[0]) < 1e-12 and abs(normal[1]) < 1e-12 and normal[2] > 0):
+            return
+        if self.type == "POLYLINE" and int(_first(self.codes, 70, 0)) & (8 | 16 | 64):
+            return                              # 3B polyline ve aglar dunya koordinatindadir
+        p10 = _first(self.codes, 10) or []
+        elev = _first(self.codes, 38, 0.0) if self.type == "LWPOLYLINE" else (p10[2] if len(p10) > 2 else 0.0)
+        w = _ocs_to_wcs([float(c) for c in normal], float(elev))
+        if self.point:
+            self.point = w(self.point)
+        if self.bbox:
+            x1, y1, x2, y2 = self.bbox
+            self.bbox = _bbox([w(p) for p in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))])
+        self.verts = [w(p) if p else p for p in self.verts]
+        if normal[2] < 0:
+            self.bulges = [-b for b in self.bulges]
+            if self.type == "ARC":
+                a1, a2 = self.extra["start_angle"], self.extra["end_angle"]
+                self.extra.update(start_angle=(180 - a2) % 360, end_angle=(180 - a1) % 360)
 
     def _poly(self):
         v = [p for p in self.verts if p]
         if not v:
             return
         self.length, self.area = poly_metrics(v, self.bulges, self.closed)
-        self.bbox = _bbox(v)
+        ends = v[1:] + (v[:1] if self.closed else [])
+        self.bbox = _bbox(v + [q for p1, p2, b in zip(v, ends, self.bulges) for q in _bulge_extremes(p1, p2, b)])
         self.point = v[0]
 
     def add_vertex(self, codes):
@@ -230,6 +285,7 @@ class Entity:
     def finish_polyline(self):
         self.closed = bool(int(_first(self.codes, 70, 0)) & 1)
         self._poly()
+        self._to_world()
 
     def summary(self, unit_m=None, raw=False):
         d = {"handle": self.handle, "type": self.type, "layer": self.layer, "space": self.space}

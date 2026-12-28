@@ -87,8 +87,11 @@ Açılar derece cinsindendir. Noktalar `[x, y]` veya `[x, y, z]` biçimindedir. 
 
 ## Güvenlik ve geri alma
 
-- **Çizimi değiştiren her çağrı geri alınabilir.** Köprü çağrıdan önce bir `UNDO Mark` koyar; `undo` aracı `UNDO Back` ile o işarete döner. Yalnız bu sunucunun bu çizimde yaptığı değişiklikler geri alınabilir; işaretten sonra elle yaptıklarınız da geri alınır.
+- **Çizimi değiştiren her çağrı geri alınabilir.** Köprü çağrıdan önce bir `UNDO Mark` koyar; `undo` aracı `UNDO Back` ile o işarete döner. Yalnız bu sunucunun bu çizimde yaptığı değişiklikler geri alınabilir; işaretten sonra elle bir değişiklik yaptıysanız ya da başka bir oturum çizdiyse `undo` durur ve haber verir. Elle yapılanların da silinmesini istiyorsanız `discard_manual: true` gerekir.
 - **Hatalı çağrı iz bırakmaz.** Değişiklik yapan bir çağrı yarıda hata verirse yaptıkları otomatik geri alınır. `atomic: true` ile `batch` için de aynısı geçerli.
+- **Var olan dosyanın üzerine yazmaz.** `save_drawing` aynı adda dosya bulursa hata verir; üzerine yazmak için `overwrite: true` gerekir.
+- **Oturumlar sırayla çalışır.** Aynı anda birden çok MCP oturumu açıksa istekler birbirini bekler.
+- **Yanlış yazılan parametre hata verir**, sessizce yok sayılmaz.
 - **Yineleme (redo) yok.** AutoCAD for Mac'te `REDO`, `UNDO Back` sonrasında çalışmıyor; işlemi tekrar yaptırın.
 - **Salt okunur mod.** `ACAD_MCP_READ_ONLY=1` ile yalnız çizimi değiştirmeyen araçlar sunulur.
 - **Araç işaretleri.** Her araç `readOnlyHint` / `destructiveHint` / `idempotentHint` bildirir; istemciler yıkıcı çağrılardan önce onay isteyebilir.
@@ -127,3 +130,7 @@ AutoCAD'den nesneleri tek tek istemek yavaş. `snapshot_drawing` açık çizimin
 - **Açık bir iletişim kutusu isteği engeller.** Bu durumda istek zaman aşımına düşer ve iptal edilir.
 - **Güvenlik:** `execute_lisp` ve `run_command` AutoCAD içinde istenen her şeyi çalıştırabilir, dosya silmek de buna dahil. İstemiyorsanız `ACAD_MCP_DISABLE_RAW=1` kullanın.
 - Kaydedilmemiş bir çizimde `save_drawing` aracına tam yol verilmesi gerekir (`/Users/.../proje.dwg`).
+
+## Testler
+
+`python3 -m unittest discover -s tests` AutoCAD gerektirmeden çalışır (yerine küçük bir taklit kullanılır).
