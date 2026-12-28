@@ -17,18 +17,22 @@ Ortam degiskenleri:
   ACAD_MCP_READ_ONLY    "1" ise yalnizca cizimi degistirmeyen araclar sunulur
 """
 
+import contextlib
+import fcntl
 import itertools
 import subprocess
 import json
 import os
+import re
 import sys
+import uuid
 import time
 from pathlib import Path
 
 import drawing_model
 
 SERVER_NAME = "autocad-mac"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.2.1"
 DEFAULT_PROTOCOL = "2025-06-18"
 
 BRIDGE_DIR = Path(os.environ.get("ACAD_MCP_DIR") or (Path.home() / "acad-mcp"))
@@ -142,12 +146,60 @@ def call(fn, *args):
     return "(" + fn + ("" if not args else " " + " ".join(args)) + ")"
 
 
+def build_save(a):
+    path = a.get("path") or None
+    if path:
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path):
+            raise ValueError("path tam yol olmali: %s" % path)
+        if not path.lower().endswith(".dwg"):
+            path += ".dwg"
+        if os.path.exists(path) and not a.get("overwrite"):
+            raise ValueError("Bu dosya zaten var: %s. Acik cizimi kaydetmek icin path vermeyin; uzerine "
+                             "yazmak icin kullanicidan onay alip overwrite=true verin." % path)
+    return call("mcp:save", lisp(path), lisp(bool(a.get("overwrite"))))
+
+
+def check_args(schema, args, what="parametre"):
+    """Yanlis yazilmis veya eksik parametreleri sessizce yok saymak yerine bildirir."""
+    if not isinstance(args, dict):
+        raise ValueError("%s bir nesne olmali" % what)
+    known = schema["properties"]
+    unknown = [k for k in args if k not in known]
+    if unknown:
+        raise ValueError("Bilinmeyen %s: %s. Gecerli olanlar: %s"
+                         % (what, ", ".join(unknown), ", ".join(known) or "(yok)"))
+    missing = [k for k in schema.get("required", []) if k not in args]
+    if missing:
+        raise ValueError("Eksik %s: %s" % (what, ", ".join(missing)))
+
+
 # --------------------------------------------------------------------------
 # Kopru
 # --------------------------------------------------------------------------
 
 class BridgeError(Exception):
     pass
+
+
+LOCK_WAIT = 120  # sn: baska bir oturumun AutoCAD istegi bitsin diye beklenecek en uzun sure
+
+
+@contextlib.contextmanager
+def bridge_lock():
+    """AutoCAD'i ayni anda tek MCP oturumu kullansin (geri alma/geri sarma karismasin)."""
+    BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(BRIDGE_DIR / "bridge.lock", "w") as f:
+        deadline = time.time() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise BridgeError("AutoCAD'i baska bir MCP oturumu kullaniyor; %d sn beklendi." % LOCK_WAIT)
+                time.sleep(0.1)
+        yield  # dosya kapaninca kilit de acilir
 
 
 # AutoCAD for Mac'in AppleScript sozlugu yok; bu yuzden AutoCAD'i one getirip
@@ -221,12 +273,12 @@ def send_to_acad(form, timeout=None):
     return payload.get("result")
 
 
-def exchange(form, timeout=None, mark=False):
+def exchange(form, timeout=None, mark=None):
     """Istegi calistirir ve AutoCAD'in tam yanitini (ok/result/error/dwg/sid/marked) doner.
-    mark=True ise once bir geri alma isareti konur (cizimi degistiren cagrilar icin)."""
+    mark verilirse once o kimlikle bir geri alma isareti konur (cizimi degistiren cagrilar icin)."""
     timeout = TIMEOUT if timeout is None else timeout
     if mark:
-        form = "(progn (mcp:mark) %s)" % form
+        form = "(progn (mcp:mark %s) %s)" % (lisp_str(mark), form)
     BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
 
     if not (BRIDGE_DIR / "status.txt").exists():
@@ -290,6 +342,10 @@ def _wait_result(req, res, timeout):
                 res.unlink()
             except OSError:
                 pass
+            if not payload.get("ok") and re.search(r"too (many|few) arguments|no function definition: MCP:",
+                                                   str(payload.get("error")), re.I):
+                payload["error"] += (" (AutoCAD'deki acad-mcp.lsp eski olabilir: cizimi kapatip acin "
+                                     "ya da APPLOAD ile yeniden yukleyin)")
             return payload
         time.sleep(0.05)
 
@@ -429,9 +485,11 @@ TOOLS = [
     tool("zoom_extents", "Tum cizimi ekrana sigdirir (ZOOM Extents).",
          {}, [], lambda a: call("mcp:zoom-extents")),
     tool("save_drawing",
-         "Cizimi kaydeder. Hic kaydedilmemis cizim icin 'path' (tam yol, .dwg) gerekir; verilirse Farkli Kaydet yapar.",
-         {"path": {"type": "string"}}, [],
-         lambda a: call("mcp:save", opt(a, "path")), timeout=120),
+         "Cizimi kaydeder. Hic kaydedilmemis cizim icin 'path' (tam yol, .dwg) gerekir; verilirse Farkli Kaydet yapar. "
+         "Ayni adda dosya varsa hata verir; overwrite=true yalnizca kullanici uzerine yazmayi onayladiysa.",
+         {"path": {"type": "string"},
+          "overwrite": {"type": "boolean", "default": False}}, [],
+         build_save, timeout=120),
     # ---- Bloklar ----
     tool("list_blocks", "Cizimdeki isimli bloklari, oznitelik olup olmadigini ve kac kez kullanildigini listeler.",
          {"pattern": {"type": "string", "description": "Ad filtresi (joker: *, or. KAPI*)"}}, [],
@@ -590,10 +648,12 @@ TOOLS += [
          [], None),
     tool("undo",
          "Bu MCP sunucusunun yaptigi son degisiklik(ler)i geri alir (her arac cagrisi veya batch bir "
-         "adimdir). AutoCAD'de UNDO Back ile o cagridan once konan isarete doner: o isaretten sonra "
-         "elle yapilan degisiklikler de geri alinir. Yalnizca bu sunucunun bu cizimde yaptigi "
-         "islemler geri alinabilir. Yineleme (redo) yoktur: geri alinan islem tekrar yapilmalidir.",
-         {"steps": {"type": "integer", "minimum": 1, "maximum": 50, "default": 1}}, [], None),
+         "adimdir). AutoCAD'de UNDO Back ile o cagridan once konan isarete doner. O isaretten sonra "
+         "elle yapilan degisiklik ya da baska bir oturumun islemi varsa reddeder. discard_manual=true "
+         "elle yapilanlari da siler; yalnizca kullanici onayladiysa kullanin. Yalnizca bu sunucunun bu "
+         "cizimde yaptigi islemler geri alinabilir. Yineleme (redo) yoktur.",
+         {"steps": {"type": "integer", "minimum": 1, "maximum": 50, "default": 1},
+          "discard_manual": {"type": "boolean", "default": False}}, [], None),
 ]
 
 # Cizimi degistirmeyen araclar (gorunum degistirenler dahil)
@@ -637,6 +697,7 @@ def build_form(name, args):
     t = TOOL_MAP.get(name)
     if t is None or t["_build"] is None:
         raise BridgeError("Bilinmeyen veya toplu islemde kullanilamayan arac: %s" % name)
+    check_args(t["inputSchema"], args or {})
     return t["_build"](args or {})
 
 
@@ -647,10 +708,16 @@ def rollback():
     time.sleep(0.4)
 
 
+def push_undo(mark, label):
+    UNDO_STACK.append({"id": mark, "label": label})
+    del UNDO_STACK[:-200]
+
+
 def run_changing(label, form, timeout, partial_ok=False):
     """Cizimi degistiren bir istegi geri alma isaretiyle calistirir.
     Hata olursa yaptigi her seyi geri alir. Basarili olursa undo yigitina ekler."""
-    payload = exchange(form, timeout, mark=True)
+    mark = uuid.uuid4().hex
+    payload = exchange(form, timeout, mark=mark)
     if not payload.get("ok"):
         if payload.get("marked") and not NO_TRIGGER:
             rollback()
@@ -658,8 +725,7 @@ def run_changing(label, form, timeout, partial_ok=False):
                               % payload.get("error"))
         raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
     if payload.get("marked"):
-        UNDO_STACK.append({"label": label, "dwg": payload.get("dwg"), "sid": payload.get("sid")})
-        del UNDO_STACK[:-200]
+        push_undo(mark, label)
     return payload.get("result")
 
 
@@ -668,7 +734,11 @@ def run_batch(args):
     atomic = bool(args.get("atomic"))
     forms = []
     for i, op in enumerate(ops, 1):
-        name = op.get("tool")
+        try:
+            check_args(TOOL_MAP["batch"]["inputSchema"]["properties"]["operations"]["items"], op, "alan")
+        except ValueError as e:
+            raise ValueError("%d. adim gecersiz: %s" % (i, e))
+        name = op["tool"]
         if name in NO_BATCH:
             raise ValueError("%d. adim: %s toplu islemde kullanilamaz" % (i, name))
         if READ_ONLY and is_mutating(name, op.get("arguments") or {}):
@@ -688,8 +758,9 @@ def run_batch(args):
         form = "(mcp:arr (list\n" + "\n".join("(mcp:try (quote %s))" % f for f in forms) + "))"
     timeout = TOOL_MAP["batch"]["_timeout"]
     label = "batch: " + ", ".join(op.get("tool") or "?" for op in ops)[:200]
+    mark = uuid.uuid4().hex
     if is_mutating("batch", args):
-        payload = exchange(form, timeout, mark=True)
+        payload = exchange(form, timeout, mark=mark)
     else:
         payload = exchange(form, timeout)
     if not payload.get("ok"):
@@ -706,7 +777,7 @@ def run_batch(args):
         summary["rolled_back"] = True
         summary["note"] = "Bir adim basarisiz oldu; atomic=true oldugu icin tum degisiklikler geri alindi."
     elif payload.get("marked"):
-        UNDO_STACK.append({"label": label, "dwg": payload.get("dwg"), "sid": payload.get("sid")})
+        push_undo(mark, label)
     return [{"type": "text", "text": json.dumps(summary if atomic else out,
                                                 ensure_ascii=False, indent=2)}]
 
@@ -781,27 +852,31 @@ def run_undo(args):
         raise ValueError("steps en az 1 olmali")
     if not UNDO_STACK:
         raise BridgeError("Geri alinacak bir MCP islemi yok (bu sunucu oturumunda cizim degistirilmedi).")
-    # Hangi cizimdeyiz? (salt okunur istek; isaret koymaz)
-    payload = exchange("(mcp:ping)")
-    dwg, sid = payload.get("dwg"), payload.get("sid")
-    avail = 0
-    for e in reversed(UNDO_STACK):
-        if e["dwg"] == dwg and e["sid"] == sid:
-            avail += 1
-        else:
-            break
-    if avail == 0:
-        raise BridgeError("Son MCP islemleri baska bir cizimde ya da cizim yeniden acildi (%s); "
-                          "geri alma isaretleri bu cizimde yok." % dwg)
-    if steps > avail:
-        raise BridgeError("Bu cizimde geri alinabilecek %d MCP islemi var, %d istendi." % (avail, steps))
+    # Bu cizimdeki isaretler, en yenisi basta: [{id, manual}]. manual = o isaretten sonra elle
+    # degisiklik yapilmis. (Salt okunur istek; isaret koymaz.)
+    payload = exchange("(mcp:undo-check 200)")
+    if not payload.get("ok"):
+        raise BridgeError("AutoCAD hatasi: %s" % payload.get("error"))
+    dwg, marks = payload.get("dwg"), payload.get("result") or []
+    own = {e["id"]: e["label"] for e in UNDO_STACK}
+    avail = next((i for i, m in enumerate(marks) if m["id"] not in own), len(marks))
+    if avail < steps:
+        if avail < len(marks):
+            raise BridgeError("Bu cizimdeki daha yeni islemi baska bir oturum yapti; once orada geri alinmali. "
+                              "Bu oturumdan geri alinabilecek islem: %d." % avail)
+        raise BridgeError("Bu cizimde (%s) geri alinabilecek %d MCP islemi var, %d istendi. Cizim yeniden "
+                          "acildiysa ya da islem elle geri alindiysa isaretler silinmistir." % (dwg, avail, steps))
+    if any(m["manual"] for m in marks[:steps]) and not args.get("discard_manual"):
+        raise BridgeError("Bu islemden sonra cizimde elle degisiklik yapilmis; geri alinirsa onlar da silinir. "
+                          "Hicbir sey geri alinmadi. Kullanici onaylarsa discard_manual=true ile tekrarlayin.")
     if not NO_TRIGGER:
         time.sleep(0.4)
         trigger_acad(["_.UNDO", "_B"] * steps)
         time.sleep(0.3)
-    undone = [UNDO_STACK.pop() for _ in range(steps)]
+    ids = [m["id"] for m in marks[:steps]]
+    UNDO_STACK[:] = [e for e in UNDO_STACK if e["id"] not in ids]
     return [{"type": "text", "text": json.dumps(
-        {"undone": [e["label"] for e in undone], "drawing": dwg,
+        {"undone": [own[i] for i in ids], "drawing": dwg,
          "remaining": avail - steps}, ensure_ascii=False, indent=2)}]
 
 
@@ -855,11 +930,19 @@ def capture_view(args):
 
 
 def run_tool(name, args):
+    if name in OFFLINE_TOOLS:
+        return _run_tool(name, args)
+    with bridge_lock():
+        return _run_tool(name, args)
+
+
+def _run_tool(name, args):
     args = args or {}
     if name not in TOOL_MAP:
         if READ_ONLY:
             raise BridgeError("%s araci salt okunur modda (ACAD_MCP_READ_ONLY=1) kapali." % name)
         raise BridgeError("Bilinmeyen arac: %s" % name)
+    check_args(TOOL_MAP[name]["inputSchema"], args)
     if name == "batch":
         return run_batch(args)
     if name == "capture_view":
@@ -929,7 +1012,8 @@ def read_resource(uri):
     r = next((r for r in RESOURCES if r["uri"] == uri), None)
     if r is None:
         raise BridgeError("Bilinmeyen kaynak: %s" % uri)
-    data = send_to_acad(r["_form"])
+    with bridge_lock():
+        data = send_to_acad(r["_form"])
     return {"contents": [{"uri": uri, "mimeType": r["mimeType"],
                           "text": json.dumps(data, ensure_ascii=False, indent=2)}]}
 

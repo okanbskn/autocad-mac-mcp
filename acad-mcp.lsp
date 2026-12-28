@@ -14,9 +14,10 @@
 ;;;  Klasor: ACAD_MCP_DIR ortam degiskeni, yoksa $HOME/acad-mcp
 ;;; ==========================================================================
 
-(setq mcp:*version* "1.2.0")
+(setq mcp:*version* "1.2.1")
 (setq mcp:*err* nil)
 (setq mcp:*marked* nil)
+(setq mcp:*undo* nil)   ; isaretler, en yenisi basta: (kimlik UNDOMARKS elle-degisiklik son-durum)
 ;; Bu yuklemeye ozgu kimlik: cizim kapatilip acilinca degisir, boylece sunucu
 ;; eski geri alma isaretlerine guvenmez.
 (setq mcp:*sid* (strcat (rtos (getvar "DATE") 2 8) "-" (itoa (getvar "MILLISECS"))))
@@ -421,13 +422,59 @@
 
 ;; Geri alma isareti: degistiren her istekten once konur. Sunucunun undo araci
 ;; UNDO Back ile bu isarete doner. UNDO kapaliysa / "One" modundaysa nil.
-(defun mcp:mark (/ uc)
+;; id: isareti koyan sunucunun verdigi kimlik (hangi oturumun islemi oldugu bilinsin).
+(defun mcp:mark (id / uc manual)
   (setq uc (getvar "UNDOCTL"))
   (if (and (= 1 (logand uc 1)) (= 0 (logand uc 2)))
     (progn
+      (mcp:undo-prune)
+      (setq manual (mcp:manual-edit))
       (mcp:with-cmd (function (lambda () (command "_.UNDO" "_M"))))
-      (setq mcp:*marked* T))
+      (setq mcp:*undo* (cons (list id (getvar "UNDOMARKS") manual nil) mcp:*undo*)
+            mcp:*marked* T))
     nil))
+
+;; Geri alinmis (artik AutoCAD'de bulunmayan) isaretleri listeden dusurur.
+(defun mcp:undo-prune ()
+  (while (and mcp:*undo* (> (cadr (car mcp:*undo*)) (getvar "UNDOMARKS")))
+    (setq mcp:*undo* (cdr mcp:*undo*))))
+
+;; Son MCP isleminden sonra cizim elle degismis mi?
+(defun mcp:manual-edit ()
+  (and mcp:*undo* (/= (cadddr (car mcp:*undo*)) (mcp:state))))
+
+;; Degistiren istek bitince cizimin durumunu isarete yazar.
+(defun mcp:mark-done (/ m)
+  (setq m (car mcp:*undo*))
+  (setq mcp:*undo* (cons (list (car m) (cadr m) (caddr m) (mcp:state)) (cdr mcp:*undo*))))
+
+;; Son n isaret, en yenisi basta. manual: o isarete donmek elle yapilan bir isi siler.
+(defun mcp:undo-check (n / m manual out)
+  (mcp:undo-prune)
+  (setq m mcp:*undo* manual (mcp:manual-edit))
+  (while (and m (> n 0))
+    (setq out    (cons (mcp:obj (list (cons "id" (car (car m))) (cons "manual" (mcp:bool manual)))) out)
+          manual (caddr (car m))
+          m      (cdr m)
+          n      (1- n)))
+  (mcp:arr (reverse out)))
+
+;; Cizimin ozeti (nesneler + katmanlar): herhangi bir nesne eklenir, silinir veya degisirse degisir.
+(defun mcp:hash-num (x)
+  (setq h (rem (+ (* h 31.0) x) 1000000007.0)))
+
+(defun mcp:hash-dxf (d / v)
+  (foreach p d
+    (setq v (cdr p))
+    (cond ((numberp v) (mcp:hash-num v))
+          ((= (type v) 'STR) (foreach c (vl-string->list v) (mcp:hash-num c)))
+          ((= (type v) 'LIST) (foreach c v (if (numberp c) (mcp:hash-num c)))))))
+
+(defun mcp:state (/ h e r)
+  (setq h 0.0 e (entnext) r (tblnext "LAYER" T))
+  (while e (mcp:hash-dxf (entget e)) (setq e (entnext e)))
+  (while r (mcp:hash-dxf r) (setq r (tblnext "LAYER")))
+  h)
 
 ;; Silmeden once onizleme: handle'larin neye karsilik geldigini doner, dokunmaz.
 (defun mcp:describe (handles / e d out)
@@ -781,7 +828,9 @@
   (mcp:with-cmd (function (lambda () (command "_.ZOOM" "_E"))))
   T)
 
-(defun mcp:save (path)
+(defun mcp:save (path overwrite)
+  (if (and path (/= path "") (not overwrite) (findfile path))
+    (mcp:fail (strcat "Bu dosya zaten var: " path)))
   (cond
     ((and path (/= path ""))
      (mcp:with-cmd
@@ -833,6 +882,7 @@
                                         (vl-catch-all-error-message js)))
                   "}")
           (strcat "{\"ok\":true,\"result\":" js "}")))))
+  (if mcp:*marked* (vl-catch-all-apply 'mcp:mark-done nil))
   ;; Her yanita cizim adi, yukleme kimligi ve geri alma isareti bilgisini ekle
   (setq out (strcat (substr out 1 (1- (strlen out)))
                     ",\"dwg\":" (mcp:json-str (getvar "DWGNAME"))
